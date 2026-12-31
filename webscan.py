@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """
 webscan.py - Authenticated web-application reconnaissance and DAST scanner.
@@ -121,6 +122,7 @@ class ScanConfig:
     test_forms: bool = False            # submit forms with test markers (writes dummy rows)
     backdoor_hunt: bool = False         # look for web shells / unexpected executables
     cookie: Optional[str] = None        # "name=value; n2=v2" used instead of login
+    auth_headers: dict[str, str] = field(default_factory=dict)  # e.g. Authorization: Bearer ...
     content_discovery: bool = True
     wordlist_path: Optional[str] = None
     exclude_patterns: list[str] = field(default_factory=list)
@@ -344,19 +346,23 @@ class Authenticator:
 
     def login(self) -> bool:
         cfg = self.cfg
-        if cfg.cookie:
+        if cfg.cookie or cfg.auth_headers:
             jar = requests.cookies.RequestsCookieJar()
             host = urlparse(cfg.base_url).hostname or ""
             if "." not in host:
                 host += ".local"            # how cookiejar names dotless hosts
-            for part in cfg.cookie.split(";"):
+            for part in (cfg.cookie or "").split(";"):
                 if "=" in part:
                     k, v = part.strip().split("=", 1)
                     jar.set(k, v, domain=host, path="/")
-            self.http.adopt_auth(jar, {})
-            log.info("Using supplied session cookie (%d values); skipping login.",
-                     len(jar))
-            return True
+            self.http.adopt_auth(jar, cfg.auth_headers)
+            bits = []
+            if jar:
+                bits.append("%d cookie(s)" % len(jar))
+            if cfg.auth_headers:
+                bits.append("header(s): " + ", ".join(cfg.auth_headers))
+            log.info("Using supplied auth (%s); skipping login.", " + ".join(bits))
+            return self._verify_supplied()
         if cfg.login_kind == "none" or not cfg.login_url:
             log.info("No login configured - scanning unauthenticated.")
             return True
@@ -368,6 +374,32 @@ class Authenticator:
             return self._login_form()
         finally:
             self.http.logging_in = False
+
+    def _verify_supplied(self) -> bool:
+        """Open the app with the supplied cookie/token. Fail only if it clearly
+        looks unauthenticated (401/403, or bounced to the login host); a plain
+        200 is accepted (single-page apps serve their shell either way)."""
+        r = self.http.get(self.cfg.base_url, allow_redirects=True)
+        if r is None:
+            log.error("Could not open %s with the supplied auth.", self.cfg.base_url)
+            return False
+        if r.status_code in (401, 403):
+            log.error("App returned HTTP %s: the token/cookie is wrong or expired.",
+                      r.status_code)
+            return False
+        login_host = urlparse(self.cfg.login_url or "").hostname
+        if login_host and urlparse(r.url).hostname == login_host:
+            log.error("App bounced to the login page (%s): auth not accepted. "
+                      "Grab a fresh token - Okta tokens expire quickly.", login_host)
+            return False
+        marker = self.cfg.logged_in_marker
+        if marker and marker not in (r.text or ""):
+            log.warning("Logged-in marker %r not found on %s. The app may be a "
+                        "single-page app that fills in after load; proceeding.",
+                        marker, r.url.split("?")[0])
+        else:
+            log.info("Auth looks good. App page: %s", r.url.split("?")[0])
+        return True
 
     @staticmethod
     def _password_form(html_text: str):
@@ -1573,6 +1605,13 @@ def parse_args(argv: list[str]) -> ScanConfig:
     ap.add_argument("--cookie",
                     help="Session cookie 'name=value; n2=v2' to use instead of "
                          "logging in (for SSO/MFA logins)")
+    ap.add_argument("--bearer",
+                    help="OAuth/Okta access token; sent as 'Authorization: Bearer "
+                         "<token>' on every request. Use this for token-based "
+                         "(Okta/OIDC) apps that have no session cookie.")
+    ap.add_argument("--header", action="append", default=[], metavar="K: V",
+                    help="Extra header on every request; repeatable "
+                         "(e.g. --header 'Authorization: Bearer eyJ...')")
     ap.add_argument("--no-content-discovery", action="store_true")
     ap.add_argument("--wordlist", help="Path to a content-discovery wordlist")
     ap.add_argument("--exclude", action="append", default=[],
@@ -1588,7 +1627,17 @@ def parse_args(argv: list[str]) -> ScanConfig:
     if not host:
         ap.error("Could not parse a host from the URL.")
 
-    using_login = a.login_kind != "none" and bool(a.login_url) and not a.cookie
+    auth_headers: dict[str, str] = {}
+    if a.bearer:
+        auth_headers["Authorization"] = "Bearer " + a.bearer.strip()
+    for hv in a.header:
+        if ":" in hv:
+            k, v = hv.split(":", 1)
+            auth_headers[k.strip()] = v.strip()
+    auth_supplied = bool(a.cookie or auth_headers)
+    if auth_supplied:
+        a.login_url = None                  # auth is supplied; no login step
+    using_login = a.login_kind != "none" and bool(a.login_url) and not auth_supplied
     if host.endswith("example.com") or (using_login and (
             "example.com" in a.login_url
             or "CHANGE_ME" in (a.username, a.password))):
@@ -1630,6 +1679,7 @@ def parse_args(argv: list[str]) -> ScanConfig:
         test_forms=a.test_forms,
         backdoor_hunt=a.backdoor_hunt,
         cookie=a.cookie,
+        auth_headers=auth_headers,
         content_discovery=not a.no_content_discovery,
         wordlist_path=a.wordlist,
         exclude_patterns=a.exclude,
@@ -1648,6 +1698,8 @@ def authorization_gate(cfg: ScanConfig) -> bool:
     print(" This tool sends active requests to:")
     for h in sorted(cfg.scope_hosts):
         print(f"   - {h}")
+    if cfg.auth_headers:
+        print(" Auth: supplied header(s) -", ", ".join(cfg.auth_headers))
     for h in sorted(cfg.login_hosts - cfg.scope_hosts):
         print(f"   - {h} (login only, not scanned)")
     print(" Only proceed if you have written permission to test these hosts.")
