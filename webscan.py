@@ -63,6 +63,34 @@ except ImportError:  # pragma: no cover
 log = logging.getLogger("webscan")
 
 
+# =========================================================================== #
+#  EDIT THESE - your login and application settings
+#  (command-line options override them)
+# =========================================================================== #
+LOGIN_URL = "https://login.example.com/login"   # the page with the login form
+APP_URL = "https://app.example.com/home"        # where you land after login
+LOGIN_USERNAME = "CHANGE_ME"
+LOGIN_PASSWORD = "CHANGE_ME"
+
+# The name="" attributes of the login inputs. Leave "" to auto-detect.
+USER_FIELD = ""
+PASS_FIELD = ""
+
+# Text shown only when logged in, e.g. "Sign out". Strongly recommended.
+LOGIN_MARKER = ""
+
+# "form" = normal HTML login page, "json" = login is an API call
+LOGIN_KIND = "form"
+
+# True  = scan the login site as well as the app.
+# False = only log in there. Use False if it is Okta, Microsoft, Ping, etc.
+SCAN_LOGIN_SITE = True
+
+# Other hosts the login bounces through. Used for login only, never scanned.
+LOGIN_ONLY_HOSTS: list[str] = []
+# =========================================================================== #
+
+
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
@@ -74,8 +102,9 @@ class ScanConfig:
     login_url: Optional[str] = None
     username: Optional[str] = None
     password: Optional[str] = None
-    user_field: str = "username"
-    pass_field: str = "password"
+    user_field: str = ""                # "" = auto-detect
+    pass_field: str = ""
+    login_hosts: set[str] = field(default_factory=set)  # login only, not scanned
     login_kind: str = "form"            # "form" | "json" | "none"
     logged_in_marker: Optional[str] = None  # text that proves we are authed
     extra_login_fields: dict[str, str] = field(default_factory=dict)
@@ -107,7 +136,7 @@ class Scope:
         self.hosts = {h.lower() for h in hosts}
         self.excludes = [re.compile(p, re.I) for p in exclude_patterns]
         # never follow these - they end the session or are noisy
-        self.logout = re.compile(r"(logout|signout|sign-out|log-off|/exit)", re.I)
+        self.logout = re.compile(r"((log|sign)[-_]?(out|off)|/exit)", re.I)
 
     def allows(self, url: str) -> bool:
         try:
@@ -150,16 +179,17 @@ class RateLimiter:
 class Http:
     cfg: ScanConfig
     limiter: RateLimiter
-    _cookies: dict[str, str] = field(default_factory=dict)
+    _cookies: Any = field(default_factory=requests.cookies.RequestsCookieJar)
     _headers: dict[str, str] = field(default_factory=dict)
     _local: threading.local = field(default_factory=threading.local)
+    logging_in: bool = False        # login-only hosts are reachable only while True
 
     def session(self) -> "requests.Session":
         s = getattr(self._local, "session", None)
         if s is None:
             s = requests.Session()
             retry = Retry(total=2, backoff_factor=0.3,
-                          status_forcelist=(502, 503, 504), allowed_methods=None)
+                          status_forcelist=(502, 503, 504), allowed_methods=("GET", "HEAD"))
             s.mount("http://", HTTPAdapter(max_retries=retry, pool_maxsize=16))
             s.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=16))
             s.headers.update({"User-Agent": self.cfg.user_agent})
@@ -169,20 +199,52 @@ class Http:
             self._local.session = s
         return s
 
-    def adopt_auth(self, cookies: dict[str, str], headers: dict[str, str]) -> None:
+    def adopt_auth(self, cookies: Any, headers: dict[str, str]) -> None:
         """Freeze the authenticated state so every thread-local session reuses it."""
-        self._cookies = dict(cookies)
+        self._cookies = cookies.copy()      # keeps each cookie tied to its domain
         self._headers = dict(headers)
         # reset current thread's session so it picks up new auth
         if getattr(self._local, "session", None) is not None:
             self._local.session = None
 
+    def host_allowed(self, url: str) -> bool:
+        p = urlparse(url)
+        hosts = {h.lower() for h in self.cfg.scope_hosts}
+        if self.logging_in:
+            hosts |= {h.lower() for h in self.cfg.login_hosts}
+        return p.scheme in ("http", "https") and (p.hostname or "").lower() in hosts
+
     def request(self, method: str, url: str, **kw) -> Optional["requests.Response"]:
-        self.limiter.wait()
+        """Send a request. Redirects are followed by hand so that every hop is
+        checked against the allowed hosts before anything is sent to it."""
+        follow = kw.pop("allow_redirects", False)
         kw.setdefault("timeout", self.cfg.timeout)
-        kw.setdefault("allow_redirects", False)
         try:
-            return self.session().request(method, url, **kw)
+            for _ in range(15):
+                if not self.host_allowed(url):
+                    log.warning("Blocked request to out-of-scope host: %s",
+                                urlparse(url).hostname)
+                    return None
+                self.limiter.wait()
+                r = self.session().request(method, url, allow_redirects=False, **kw)
+                if not follow or not r.is_redirect:
+                    return r
+                nxt = urljoin(r.url, r.headers["Location"])
+                if not self.host_allowed(nxt):
+                    log.warning("Not following redirect to out-of-scope host: %s",
+                                urlparse(nxt).hostname)
+                    return r
+                kw.pop("params", None)
+                if r.status_code == 303 or (r.status_code in (301, 302)
+                                            and method.upper() == "POST"):
+                    method = "GET"
+                    kw.pop("data", None)
+                    kw.pop("json", None)
+                if urlparse(nxt).netloc != urlparse(url).netloc:
+                    kw.pop("headers", None)
+                url = nxt
+            log.warning("Too many redirects, stopped at %s", urlparse(url).hostname)
+            return None
         except requests.RequestException as exc:
             log.debug("request failed %s %s: %s", method, url, exc)
             return None
@@ -283,11 +345,14 @@ class Authenticator:
     def login(self) -> bool:
         cfg = self.cfg
         if cfg.cookie:
-            jar: dict[str, str] = {}
+            jar = requests.cookies.RequestsCookieJar()
+            host = urlparse(cfg.base_url).hostname or ""
+            if "." not in host:
+                host += ".local"            # how cookiejar names dotless hosts
             for part in cfg.cookie.split(";"):
                 if "=" in part:
                     k, v = part.strip().split("=", 1)
-                    jar[k] = v
+                    jar.set(k, v, domain=host, path="/")
             self.http.adopt_auth(jar, {})
             log.info("Using supplied session cookie (%d values); skipping login.",
                      len(jar))
@@ -296,9 +361,21 @@ class Authenticator:
             log.info("No login configured - scanning unauthenticated.")
             return True
 
-        if cfg.login_kind == "json":
-            return self._login_json()
-        return self._login_form()
+        self.http.logging_in = True
+        try:
+            if cfg.login_kind == "json":
+                return self._login_json()
+            return self._login_form()
+        finally:
+            self.http.logging_in = False
+
+    @staticmethod
+    def _password_form(html_text: str):
+        soup = BeautifulSoup(html_text or "", "html.parser")
+        for f in soup.find_all("form"):
+            if f.find("input", attrs={"type": re.compile("^password$", re.I)}):
+                return f
+        return None
 
     def _login_form(self) -> bool:
         cfg = self.cfg
@@ -306,37 +383,83 @@ class Authenticator:
         if r is None:
             log.error("Could not load login page.")
             return False
+        form = self._password_form(r.text)
+        if form is None:
+            log.error("No password form in the HTML at %s. The page is probably "
+                      "built by JavaScript or asks for the username first. Use "
+                      "--login-kind json with the login API URL, or --cookie.",
+                      r.url.split("?")[0])
+            return False
 
-        payload: dict[str, str] = {
-            cfg.user_field: cfg.username or "",
-            cfg.pass_field: cfg.password or "",
-        }
+        # Work out the field names, and carry over every hidden field
+        # (CSRF tokens, __VIEWSTATE, ReturnUrl, RelayState, ...).
+        payload: dict[str, str] = {}
+        user_field, pass_field = cfg.user_field, cfg.pass_field
+        last_text = ""
+        for inp in form.find_all("input"):
+            name, kind = inp.get("name"), (inp.get("type") or "text").lower()
+            if not name:
+                continue
+            if kind == "hidden":
+                payload[name] = inp.get("value", "")
+            elif kind in ("text", "email", "tel"):
+                last_text = name
+            elif kind == "password":
+                user_field = user_field or last_text
+                pass_field = pass_field or name
+        submit = form.find(["button", "input"], attrs={"type": "submit", "name": True})
+        if submit is not None:
+            payload[submit["name"]] = submit.get("value", "")
+        if not user_field or not pass_field:
+            log.error("Could not detect the login field names. Set USER_FIELD "
+                      "and PASS_FIELD.")
+            return False
+        log.info("Login fields: user=%s password=%s", user_field, pass_field)
+        payload[user_field] = cfg.username or ""
+        payload[pass_field] = cfg.password or ""
         payload.update(cfg.extra_login_fields)
-        meta_csrf = {}
-        for k, v in self._csrf_fields(r.text).items():
-            if k == "_meta_csrf":
-                meta_csrf["X-CSRF-Token"] = v
-            else:
-                payload.setdefault(k, v)
+        meta = self._csrf_fields(r.text).get("_meta_csrf")
+        headers = {"X-CSRF-Token": meta} if meta else {}
 
-        # figure out the form action
-        action = cfg.login_url
-        soup = BeautifulSoup(r.text, "html.parser")
-        form = None
-        for f in soup.find_all("form"):
-            if f.find("input", attrs={"type": "password"}):
-                form = f
-                break
-        if form is not None and form.get("action"):
-            action = urljoin(cfg.login_url, form["action"])
-
-        resp = self.http.post(action, data=payload, headers=meta_csrf,
+        action = urljoin(r.url, form.get("action") or r.url)
+        if not self.http.host_allowed(action):
+            log.error("The login form posts to %s, which is not allowed. If that "
+                      "is right, add it to LOGIN_ONLY_HOSTS.",
+                      urlparse(action).hostname)
+            return False
+        resp = self.http.post(action, data=payload, headers=headers,
                               allow_redirects=True)
-        return self._confirm_auth(resp)
+        return self._confirm_auth(self._follow_handoff(resp))
+
+    def _follow_handoff(self, resp):
+        """Submit the hidden auto-post forms that SAML/OIDC logins use to pass
+        you from the login site to the application site."""
+        for _ in range(5):
+            if resp is None:
+                return None
+            form = BeautifulSoup(resp.text or "", "html.parser").find("form")
+            if form is None or (form.get("method") or "").upper() != "POST":
+                return resp
+            data, visible = {}, False
+            for inp in form.find_all(["input", "textarea", "select"]):
+                kind = (inp.get("type") or "text").lower()
+                if kind == "hidden" and inp.get("name"):
+                    data[inp["name"]] = inp.get("value", "")
+                elif kind != "submit":
+                    visible = True
+            if visible or not any(re.fullmatch(
+                    r"SAMLResponse|SAMLRequest|id_token|code|access_token|wresult|token",
+                    k, re.I) for k in data):
+                return resp
+            action = urljoin(resp.url, form.get("action") or resp.url)
+            log.info("Passing login on to %s", urlparse(action).hostname)
+            resp = self.http.post(action, data=data, allow_redirects=True)
+        return resp
 
     def _login_json(self) -> bool:
         cfg = self.cfg
-        body = {cfg.user_field: cfg.username, cfg.pass_field: cfg.password}
+        body = {cfg.user_field or "username": cfg.username,
+                cfg.pass_field or "password": cfg.password}
         body.update(cfg.extra_login_fields)
         resp = self.http.post(cfg.login_url, json=body, allow_redirects=True)
         if resp is None:
@@ -354,25 +477,40 @@ class Authenticator:
         headers = {}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        self.http.adopt_auth(dict(self.http.session().cookies), headers)
+        self.http.adopt_auth(self.http.session().cookies, headers)
         return self._confirm_auth(resp, already_adopted=True)
 
     def _confirm_auth(self, resp, already_adopted: bool = False) -> bool:
         if resp is None:
             log.error("Login request failed.")
             return False
+        if resp.status_code >= 400:
+            log.error("Login was rejected: HTTP %s from %s", resp.status_code,
+                      urlparse(resp.url).hostname)
+            return False
+        # Open the app itself: this proves the login carried over to that site.
+        app = self._follow_handoff(
+            self.http.get(self.cfg.base_url, allow_redirects=True))
+        if app is None or app.is_redirect or app.status_code >= 400:
+            log.error("Logged in, but the app page did not open (HTTP %s). See any "
+                      "blocked host above; add it to LOGIN_ONLY_HOSTS if it is "
+                      "part of your login.", getattr(app, "status_code", "none"))
+            return False
+        if self._password_form(app.text) is not None:
+            log.error("Login failed: the app still shows a login form. Check the "
+                      "username, password and field names.")
+            return False
+        marker = self.cfg.logged_in_marker
+        if marker and marker not in app.text and marker not in (resp.text or ""):
+            log.error("Login failed: marker %r not found.", marker)
+            return False
+        if not marker:
+            log.warning("No LOGIN_MARKER set, so login is likely but not proven.")
         if not already_adopted:
-            self.http.adopt_auth(dict(self.http.session().cookies), {})
-
-        ok = resp.status_code < 400
-        if self.cfg.logged_in_marker:
-            ok = self.cfg.logged_in_marker in (resp.text or "")
-        got_cookie = bool(self.http.session().cookies)
-        log.info("Login status=%s cookies=%s marker_ok=%s",
-                 resp.status_code, got_cookie, ok)
-        if not ok:
-            log.warning("Could not confirm authenticated session. "
-                        "Check --login-marker / field names. Continuing anyway.")
+            self.http.adopt_auth(self.http.session().cookies, {})
+        else:
+            self.http.adopt_auth(self.http.session().cookies, self.http._headers)
+        log.info("Login OK. App page: %s", app.url.split("?")[0])
         return True
 
 
@@ -400,6 +538,18 @@ def extract_js_endpoints(text: str, base: str) -> set[str]:
 # --------------------------------------------------------------------------- #
 # Crawler
 # --------------------------------------------------------------------------- #
+def site_roots(cfg: ScanConfig) -> list[str]:
+    """The app URL, plus the root of each site being scanned."""
+    roots = [cfg.base_url.rstrip("/") + "/"]
+    for u in (cfg.base_url, cfg.login_url):
+        if u:
+            p = urlparse(u)
+            root = f"{p.scheme}://{p.netloc}/"
+            if (p.hostname or "").lower() in cfg.scope_hosts and root not in roots:
+                roots.append(root)
+    return roots
+
+
 class Crawler:
     def __init__(self, http: Http, cfg: ScanConfig, scope: Scope):
         self.http = http
@@ -424,23 +574,20 @@ class Crawler:
 
     def seed(self) -> list[str]:
         seeds = [self.cfg.base_url]
-        # robots + sitemap
-        for path in ("/robots.txt", "/sitemap.xml"):
-            u = urljoin(self.cfg.base_url, path)
-            r = self.http.get(u, allow_redirects=True)
-            if r is None or r.status_code >= 400:
-                continue
-            if "robots" in path:
-                for line in r.text.splitlines():
-                    m = re.match(r"(?:Allow|Disallow|Sitemap):\s*(\S+)", line, re.I)
-                    if m:
-                        cand = urljoin(self.cfg.base_url, m.group(1))
-                        if self.scope.allows(cand):
-                            seeds.append(cand)
-            else:
-                for m in re.finditer(r"<loc>\s*([^<\s]+)\s*</loc>", r.text, re.I):
-                    if self.scope.allows(m.group(1)):
-                        seeds.append(m.group(1))
+        if self.cfg.login_url:
+            seeds.append(self.cfg.login_url)    # dropped later if not in scope
+        for root in site_roots(self.cfg):
+            for path in ("/robots.txt", "/sitemap.xml"):
+                r = self.http.get(urljoin(root, path), allow_redirects=True)
+                if r is None or r.status_code >= 400:
+                    continue
+                if "robots" in path:
+                    found = re.findall(r"^(?:Allow|Disallow|Sitemap):\s*(\S+)",
+                                       r.text, re.I | re.M)
+                else:
+                    found = re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", r.text, re.I)
+                seeds += [u for u in (urljoin(root, f) for f in found)
+                          if self.scope.allows(u)]
         return seeds
 
     def discover_api_specs(self) -> None:
@@ -449,8 +596,8 @@ class Crawler:
             "/api-docs", "/api/swagger.json", "/swagger/v1/swagger.json",
             "/openapi.yaml", "/.well-known/openapi.json",
         ]
-        for path in candidates:
-            u = urljoin(self.cfg.base_url, path)
+        for u in dict.fromkeys(urljoin(root, c) for root in site_roots(self.cfg)
+                               for c in candidates):
             if not self.scope.allows(u):
                 continue
             r = self.http.get(u, allow_redirects=True)
@@ -465,7 +612,7 @@ class Crawler:
             if isinstance(spec.get("basePath"), str):
                 base_path = spec["basePath"]
             for p, methods in paths.items():
-                full = urljoin(self.cfg.base_url, base_path.rstrip("/") + "/" + p.lstrip("/"))
+                full = urljoin(u, base_path.rstrip("/") + "/" + p.lstrip("/"))
                 if not self.scope.allows(full):
                     continue
                 if isinstance(methods, dict):
@@ -473,7 +620,7 @@ class Crawler:
                         if verb.lower() in ("get", "post", "put", "delete", "patch"):
                             self._record_endpoint(
                                 Endpoint(full, verb.upper(), source="openapi"))
-            log.info("Parsed API spec at %s (%d paths)", path, len(paths))
+            log.info("Parsed API spec at %s (%d paths)", u, len(paths))
 
     def _parse_page(self, url: str, depth: int, frontier: deque) -> None:
         r = self.http.get(url, allow_redirects=False)
@@ -609,8 +756,9 @@ class ContentDiscovery:
                 return [w.strip() for w in fh if w.strip() and not w.startswith("#")]
         return DEFAULT_WORDLIST
 
-    def _probe(self, word: str) -> None:
-        u = urljoin(self.cfg.base_url.rstrip("/") + "/", word.lstrip("/"))
+    def _probe(self, job: tuple[str, str]) -> None:
+        root, word = job
+        u = urljoin(root, word.lstrip("/"))
         if not self.scope.allows(u):
             return
         r = self.http.get(u, allow_redirects=False)
@@ -635,9 +783,10 @@ class ContentDiscovery:
         if not self.cfg.content_discovery:
             return
         words = self.words()
-        log.info("Content discovery: %d candidates", len(words))
+        jobs = [(root, w) for root in site_roots(self.cfg) for w in words]
+        log.info("Content discovery: %d candidates", len(jobs))
         with futures.ThreadPoolExecutor(max_workers=self.cfg.threads) as pool:
-            list(pool.map(self._probe, words))
+            list(pool.map(self._probe, jobs))
 
 
 # --------------------------------------------------------------------------- #
@@ -1309,13 +1458,17 @@ class Reporter:
 # --------------------------------------------------------------------------- #
 # Orchestration
 # --------------------------------------------------------------------------- #
-def run_scan(cfg: ScanConfig) -> None:
+def run_scan(cfg: ScanConfig, login_only: bool = False) -> bool:
     limiter = RateLimiter(cfg.rate_per_sec)
     http = Http(cfg, limiter)
     scope = Scope(cfg.scope_hosts, cfg.exclude_patterns)
     findings = FindingStore()
 
-    Authenticator(http, cfg).login()
+    if not Authenticator(http, cfg).login():
+        log.error("Stopping: not logged in, so scan results would be misleading.")
+        return False
+    if login_only:
+        return True
 
     crawler = Crawler(http, cfg, scope)
     crawler.crawl()
@@ -1375,6 +1528,7 @@ def run_scan(cfg: ScanConfig) -> None:
         if by[sev]:
             print(f"  {sev:8}: {by[sev]}")
     print(f"Report: {cfg.out_dir}/report.html (+ .md / .json)")
+    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -1384,14 +1538,18 @@ def parse_args(argv: list[str]) -> ScanConfig:
     ap = argparse.ArgumentParser(
         description="Authorized authenticated web app recon + DAST scanner.",
         epilog="Run ONLY against systems you are authorized to test.")
-    ap.add_argument("url", help="Base URL, e.g. https://staging.example.com")
-    ap.add_argument("--login-url", help="Login form or API URL")
-    ap.add_argument("--username")
-    ap.add_argument("--password")
-    ap.add_argument("--user-field", default="username")
-    ap.add_argument("--pass-field", default="password")
-    ap.add_argument("--login-kind", choices=("form", "json", "none"), default="form")
-    ap.add_argument("--login-marker",
+    ap.add_argument("url", nargs="?", default=APP_URL,
+                    help="App URL (default: APP_URL in this file)")
+    ap.add_argument("--login-url", default=LOGIN_URL, help="Login form or API URL")
+    ap.add_argument("--username", default=LOGIN_USERNAME)
+    ap.add_argument("--password", default=LOGIN_PASSWORD)
+    ap.add_argument("--user-field", default=USER_FIELD)
+    ap.add_argument("--pass-field", default=PASS_FIELD)
+    ap.add_argument("--login-kind", choices=("form", "json", "none"),
+                    default=LOGIN_KIND)
+    ap.add_argument("--check-login", action="store_true",
+                    help="Only test the login, then stop without scanning")
+    ap.add_argument("--login-marker", default=LOGIN_MARKER or None,
                     help="Text that only appears when logged in (confirms auth)")
     ap.add_argument("--login-field", action="append", default=[],
                     metavar="name=value", help="Extra login field; repeatable")
@@ -1430,6 +1588,20 @@ def parse_args(argv: list[str]) -> ScanConfig:
     if not host:
         ap.error("Could not parse a host from the URL.")
 
+    using_login = a.login_kind != "none" and bool(a.login_url) and not a.cookie
+    if host.endswith("example.com") or (using_login and (
+            "example.com" in a.login_url
+            or "CHANGE_ME" in (a.username, a.password))):
+        ap.error("Fill in LOGIN_URL, APP_URL, LOGIN_USERNAME and LOGIN_PASSWORD "
+                 "at the top of this file first.")
+    if a.login_kind == "none":
+        a.login_url = None
+    login_host = urlparse(a.login_url or "").hostname
+    scope_hosts = {host, *(h.lower() for h in a.scope)}
+    login_hosts = {h.lower() for h in LOGIN_ONLY_HOSTS}
+    if login_host:
+        (scope_hosts if SCAN_LOGIN_SITE else login_hosts).add(login_host)
+
     extra = {}
     for kv in a.login_field:
         if "=" in kv:
@@ -1438,7 +1610,8 @@ def parse_args(argv: list[str]) -> ScanConfig:
 
     cfg = ScanConfig(
         base_url=a.url.rstrip("/"),
-        scope_hosts={host, *a.scope},
+        scope_hosts=scope_hosts,
+        login_hosts=login_hosts,
         login_url=a.login_url,
         username=a.username,
         password=a.password,
@@ -1464,6 +1637,7 @@ def parse_args(argv: list[str]) -> ScanConfig:
         verify_tls=not a.insecure,
     )
     cfg._authorized = a.yes_i_am_authorized  # type: ignore[attr-defined]
+    cfg._check_login = a.check_login          # type: ignore[attr-defined]
     cfg._verbose = a.verbose                  # type: ignore[attr-defined]
     return cfg
 
@@ -1474,6 +1648,8 @@ def authorization_gate(cfg: ScanConfig) -> bool:
     print(" This tool sends active requests to:")
     for h in sorted(cfg.scope_hosts):
         print(f"   - {h}")
+    for h in sorted(cfg.login_hosts - cfg.scope_hosts):
+        print(f"   - {h} (login only, not scanned)")
     print(" Only proceed if you have written permission to test these hosts.")
     print("=" * 68)
     if getattr(cfg, "_authorized", False):
@@ -1499,7 +1675,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("Aborted: authorization not confirmed.")
         return 2
     t0 = time.monotonic()
-    run_scan(cfg)
+    if not run_scan(cfg, login_only=getattr(cfg, "_check_login", False)):
+        return 3
     log.info("Done in %.1fs", time.monotonic() - t0)
     return 0
 
