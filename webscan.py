@@ -590,6 +590,7 @@ class Crawler:
         self.seen_urls: set[str] = set()
         self.endpoints: dict[tuple, Endpoint] = {}
         self.forms: dict[tuple, FormModel] = {}
+        self.skipped_dangerous: set[str] = set()
         self._lock = threading.Lock()
 
     def _record_endpoint(self, ep: Endpoint) -> None:
@@ -682,9 +683,16 @@ class Crawler:
         for a in soup.find_all("a", href=True):
             nxt = urljoin(url, a["href"])
             nnxt = self._normalize(nxt)
-            if self.scope.allows(nxt) and nnxt not in self.seen_urls:
-                if depth + 1 <= self.cfg.max_depth:
-                    frontier.append((nxt, depth + 1))
+            if not self.scope.allows(nxt):
+                continue
+            if DANGEROUS_URL.search(nxt):
+                with self._lock:
+                    self.skipped_dangerous.add(nxt)
+                self._record_endpoint(Endpoint(nxt, "GET", source="crawl",
+                    params=tuple(k for k, _ in parse_qsl(urlparse(nxt).query))))
+                continue                 # never request a destructive link
+            if nnxt not in self.seen_urls and depth + 1 <= self.cfg.max_depth:
+                frontier.append((nxt, depth + 1))
         # src-bearing resources that may be JS endpoints
         for tag in soup.find_all(["script", "iframe"], src=True):
             nxt = urljoin(url, tag["src"])
@@ -841,6 +849,13 @@ STACK_TRACE = re.compile(
 DANGEROUS_FORM = re.compile(
     r"(delete|remove|destroy|drop|purge|logout|signout|pay|purchase|checkout|"
     r"transfer|password|reset|unsubscribe|deactivate|close-account)", re.I)
+# URLs we never request: a GET to one of these can change or destroy data.
+# Edit this list to match your app's verbs.
+DANGEROUS_URL = re.compile(
+    r"(?:^|[/?&=._-])(?:delete|destroy|remove|drop|purge|deactivate|disable|"
+    r"revoke|terminate|logout|signout|signoff|logoff|unsubscribe|withdraw|"
+    r"refund|wipe|truncate|reset|approve|reject|cancel|void|close-account|"
+    r"send|transfer|pay|checkout)(?:[/?&=._-]|$)", re.I)
 TOKEN_FIELD = re.compile(
     r"csrf|token|authenticity|nonce|__requestverification|__viewstate|"
     r"__eventvalidation", re.I)
@@ -1050,24 +1065,42 @@ class VulnScanner:
                                 "Verify manually with a tool like sqlmap on this param.",
                     confidence="tentative", category="sqli"))
                 continue
-            # boolean-based differential (non-destructive)
+            # boolean-based differential.
+            # Measure the page's natural variance first, then require the TRUE
+            # payload to look like the baseline AND the FALSE payload to differ,
+            # and confirm it a second time, so dynamic pages don't false-positive.
             orig = q.get(name, "") or "1"
+            base2 = self.http.get(url, allow_redirects=False)
+            if base2 is None or not base2.text:
+                continue
+            variance = abs(base_len - len(base2.text))
+            thresh = max(120, variance * 4, int(0.30 * base_len))
             q_true = dict(q); q_true[name] = f"{orig}' OR '1'='1"
             q_false = dict(q); q_false[name] = f"{orig}' AND '1'='2"
-            rt = self.http.get(self._rebuild(url, q_true), allow_redirects=False)
-            rf = self.http.get(self._rebuild(url, q_false), allow_redirects=False)
-            if rt is not None and rf is not None and rt.text and rf.text:
+
+            def _matches() -> Optional[tuple[int, int]]:
+                rt = self.http.get(self._rebuild(url, q_true), allow_redirects=False)
+                rf = self.http.get(self._rebuild(url, q_false), allow_redirects=False)
+                if rt is None or rf is None or not rt.text or not rf.text:
+                    return None
                 lt, lf = len(rt.text), len(rf.text)
-                if abs(lt - lf) > max(60, int(0.25 * base_len)):
-                    self.findings.add(Finding(
-                        title="Boolean-based response differential (possible SQL injection)",
-                        severity="high", url=url, param=name,
-                        evidence=f"TRUE vs FALSE payload body sizes differ: {lt} vs {lf}.",
-                        reproduction=(f"TRUE:  curl -s \"{self._rebuild(url, q_true)}\" | wc -c\n"
-                                      f"FALSE: curl -s \"{self._rebuild(url, q_false)}\" | wc -c"),
-                        remediation="Parameterized queries. Confirm manually before reporting.",
-                        confidence="tentative", category="sqli"))
-                    continue
+                if abs(lt - base_len) <= thresh and abs(lf - base_len) > thresh:
+                    return (lt, lf)
+                return None
+
+            first = _matches()
+            if first and _matches():        # same directional pattern twice
+                lt, lf = first
+                self.findings.add(Finding(
+                    title="Boolean-based response differential (possible SQL injection)",
+                    severity="high", url=url, param=name,
+                    evidence=(f"TRUE payload tracks the baseline (~{base_len}b, "
+                              f"{lt}b) while FALSE diverges ({lf}b); variance ~{variance}b."),
+                    reproduction=(f"TRUE:  curl -s \"{self._rebuild(url, q_true)}\" | wc -c\n"
+                                  f"FALSE: curl -s \"{self._rebuild(url, q_false)}\" | wc -c"),
+                    remediation="Parameterized queries. Confirm manually before reporting.",
+                    confidence="tentative", category="sqli"))
+                continue
             # bounded time-based, only in aggressive mode
             if self.cfg.aggressive:
                 q_t = dict(q); q_t[name] = f"{orig}'||pg_sleep(5)--"
@@ -1515,12 +1548,14 @@ def run_scan(cfg: ScanConfig, login_only: bool = False) -> bool:
     log.info("Scanning %d endpoints for issues...", len(endpoints))
 
     def scan_one(ep: Endpoint) -> None:
+        if DANGEROUS_URL.search(ep.url):
+            return                       # safety: never touch destructive URLs
         try:
             scanner.check_headers_and_cookies(ep.url)
             scanner.check_info_disclosure(ep.url)
             scanner.check_directory_listing(ep.url)
             scanner.check_cors(ep.url)
-            if cfg.active and ep.params:
+            if cfg.active and (ep.params or urlparse(ep.url).query):
                 scanner.check_reflected_xss(ep.url)
                 scanner.check_sqli(ep.url)
                 scanner.check_open_redirect(ep.url)
@@ -1531,6 +1566,20 @@ def run_scan(cfg: ScanConfig, login_only: bool = False) -> bool:
 
     with futures.ThreadPoolExecutor(max_workers=cfg.threads) as pool:
         list(pool.map(scan_one, endpoints))
+
+    skipped = sorted(crawler.skipped_dangerous |
+                     {e.url for e in endpoints if DANGEROUS_URL.search(e.url)})
+    if skipped:
+        findings.add(Finding(
+            title="Destructive-looking URLs left untested (by design)",
+            severity="info", url=cfg.base_url, param="",
+            evidence=f"{len(skipped)} URL(s) matched a destructive pattern and "
+                     "were never requested: " + ", ".join(skipped[:25]),
+            reproduction="Review these by hand in a safe environment.",
+            remediation="Confirm these actions need POST + a CSRF token and are not "
+                        "reachable by GET. Test them manually, not with a crawler.",
+            confidence="firm", category="safety"))
+        log.info("Safety: %d destructive-looking URL(s) left untested.", len(skipped))
 
     for form in crawler.forms.values():
         scanner.check_csrf(form)
@@ -1566,22 +1615,28 @@ def run_scan(cfg: ScanConfig, login_only: bool = False) -> bool:
 # --------------------------------------------------------------------------- #
 # CLI + authorization gate
 # --------------------------------------------------------------------------- #
+def _opt(name: str, fallback):
+    """Return the top-of-file setting if it exists, else a safe default.
+    Keeps the script working even if the settings block was edited out."""
+    return globals().get(name, fallback)
+
+
 def parse_args(argv: list[str]) -> ScanConfig:
     ap = argparse.ArgumentParser(
         description="Authorized authenticated web app recon + DAST scanner.",
         epilog="Run ONLY against systems you are authorized to test.")
-    ap.add_argument("url", nargs="?", default=APP_URL,
+    ap.add_argument("url", nargs="?", default=_opt("APP_URL", None),
                     help="App URL (default: APP_URL in this file)")
-    ap.add_argument("--login-url", default=LOGIN_URL, help="Login form or API URL")
-    ap.add_argument("--username", default=LOGIN_USERNAME)
-    ap.add_argument("--password", default=LOGIN_PASSWORD)
-    ap.add_argument("--user-field", default=USER_FIELD)
-    ap.add_argument("--pass-field", default=PASS_FIELD)
+    ap.add_argument("--login-url", default=_opt("LOGIN_URL", None), help="Login form or API URL")
+    ap.add_argument("--username", default=_opt("LOGIN_USERNAME", None))
+    ap.add_argument("--password", default=_opt("LOGIN_PASSWORD", None))
+    ap.add_argument("--user-field", default=_opt("USER_FIELD", ""))
+    ap.add_argument("--pass-field", default=_opt("PASS_FIELD", ""))
     ap.add_argument("--login-kind", choices=("form", "json", "none"),
-                    default=LOGIN_KIND)
+                    default=_opt("LOGIN_KIND", "form"))
     ap.add_argument("--check-login", action="store_true",
                     help="Only test the login, then stop without scanning")
-    ap.add_argument("--login-marker", default=LOGIN_MARKER or None,
+    ap.add_argument("--login-marker", default=(_opt("LOGIN_MARKER", "") or None),
                     help="Text that only appears when logged in (confirms auth)")
     ap.add_argument("--login-field", action="append", default=[],
                     metavar="name=value", help="Extra login field; repeatable")
@@ -1647,9 +1702,9 @@ def parse_args(argv: list[str]) -> ScanConfig:
         a.login_url = None
     login_host = urlparse(a.login_url or "").hostname
     scope_hosts = {host, *(h.lower() for h in a.scope)}
-    login_hosts = {h.lower() for h in LOGIN_ONLY_HOSTS}
+    login_hosts = {h.lower() for h in _opt("LOGIN_ONLY_HOSTS", [])}
     if login_host:
-        (scope_hosts if SCAN_LOGIN_SITE else login_hosts).add(login_host)
+        (scope_hosts if _opt("SCAN_LOGIN_SITE", True) else login_hosts).add(login_host)
 
     extra = {}
     for kv in a.login_field:
